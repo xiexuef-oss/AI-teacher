@@ -1,5 +1,6 @@
 import csv
 
+import pytest
 from validate_evaluation_manifest import validate_manifest
 
 
@@ -7,6 +8,19 @@ def test_empty_template_is_not_a_release_ready_dataset():
     report = validate_manifest("evaluation/golden_dataset_manifest.csv", minimum=300)
     assert not report["ready"] and report["valid_items"] == 0
     assert any("300" in error for error in report["errors"])
+
+
+@pytest.mark.parametrize("corrupt", [b'"unterminated', b"\xff"])
+def test_broken_csv_or_encoding_is_reported_without_counting_rows(tmp_path, corrupt):
+    with open("evaluation/golden_dataset_manifest.csv", "rb") as source:
+        header = source.readline().rstrip()
+    path = tmp_path / "manifest.csv"
+    path.write_bytes(header + b"\n" + corrupt)
+
+    report = validate_manifest(path, minimum=1)
+
+    assert not report["ready"] and report["valid_items"] == 0
+    assert report["errors"] == ["登记表须为有效的 UTF-8 CSV 文件"]
 
 
 def test_malformed_manifest_reports_rows_without_crashing(tmp_path):
@@ -44,7 +58,10 @@ def test_missing_authorization_and_duplicate_ids_are_rejected(tmp_path):
     assert any("重复" in error for error in report["errors"])
 
 
-def test_complete_registration_is_valid_but_does_not_verify_license_contents(tmp_path):
+@pytest.mark.parametrize("knowledge_codes", ["math.quadratic.graph", "", " ; ", "math.a;;math.b"])
+def test_complete_registration_is_valid_but_does_not_verify_license_contents(
+    tmp_path, knowledge_codes
+):
     with open("evaluation/golden_dataset_manifest.csv", encoding="utf-8-sig") as source:
         fields = next(csv.reader(source))
     row = dict.fromkeys(fields, "")
@@ -54,6 +71,7 @@ def test_complete_registration_is_valid_but_does_not_verify_license_contents(tmp
         question_type="fill",
         answer_mode="fill",
         modality="text",
+        knowledge_codes=knowledge_codes,
         difficulty="2",
         source_type="self_authored",
         source_name="自编测试登记",
@@ -69,6 +87,10 @@ def test_complete_registration_is_valid_but_does_not_verify_license_contents(tmp
         writer.writeheader()
         writer.writerow(row)
     report = validate_manifest(path, minimum=1)
+    if knowledge_codes != "math.quadratic.graph":
+        assert not report["ready"] and report["valid_items"] == 0
+        assert any("knowledge_codes" in error for error in report["errors"])
+        return
     assert report["ready"] and report["valid_items"] == 1
     assert report["subjects"] == {"math": 1}
     assert report["regions"] == {"": 1}

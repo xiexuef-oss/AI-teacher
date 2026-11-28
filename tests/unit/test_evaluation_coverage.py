@@ -10,12 +10,12 @@ from check_evaluation_coverage import check_coverage
 from validate_evaluation_manifest import FIELDS
 
 
-def files(tmp_path, results):
+def files(tmp_path, results, *, items=("one", "two")):
     manifest = tmp_path / "manifest.csv"
     with manifest.open("w", encoding="utf-8", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=FIELDS)
         writer.writeheader()
-        for item in ("one", "two"):
+        for item in items:
             record = dict.fromkeys(FIELDS, "")
             record.update(
                 item_id=item,
@@ -23,6 +23,8 @@ def files(tmp_path, results):
                 question_type="fill",
                 answer_mode="fill",
                 modality="text",
+                region_code="CN-51",
+                knowledge_codes="math.quadratic.graph",
                 difficulty="2",
                 source_type="self_authored",
                 source_name="private-source",
@@ -84,6 +86,44 @@ def test_coverage_records_input_digests_without_disclosing_metadata(tmp_path):
     assert updated["results_sha256"] != report["results_sha256"]
 
 
+def test_default_release_threshold_requires_300_distinct_results_for_the_required_model(tmp_path):
+    items = [f"fixture-{index}" for index in range(300)]
+    rows = [(item, "m") for item in items]
+    required = [("ocr_extract", "fixture", "m")]
+    manifest, results = files(tmp_path, rows[:-1], items=items[:-1])
+    assert check_coverage(manifest, results, required_groups=required)["code"] == (
+        "incomplete_registration"
+    )
+
+    manifest, results = files(tmp_path, rows[:-1] + rows[:1], items=items)
+    partial = check_coverage(manifest, results, required_groups=required)
+    assert not partial["ready"] and partial["groups"][0]["missing_items"] == 1
+
+    manifest, results = files(tmp_path, rows, items=items)
+    complete = check_coverage(manifest, results, required_groups=required)
+    assert complete["ready"] and complete["groups"][0]["evaluated_items"] == 300
+    assert (
+        check_coverage(
+            manifest, results, required_groups=required, required_strata=[("CN-50", "math", 50)]
+        )["code"]
+        == "incomplete_registration"
+    )
+    assert check_coverage(
+        manifest, results, required_groups=required, required_strata=[("CN-51", "math", 50)]
+    )["ready"]
+    report = check_coverage(
+        manifest,
+        results,
+        required_groups=required,
+        required_strata=[("CN-51", "math", 50), ("CN-50", "physics", 50)],
+    )
+    assert report["strata"] == [
+        {"region_code": "CN-51", "subject": "math", "minimum": 50, "valid_items": 300},
+        {"region_code": "CN-50", "subject": "physics", "minimum": 50, "valid_items": 0},
+    ]
+    assert "private" not in json.dumps(report)
+
+
 def test_coverage_rejects_results_updated_during_validation(tmp_path, monkeypatch):
     manifest, results = files(tmp_path, [("one", "m"), ("two", "m")])
     read_results = coverage_tool.read_results
@@ -121,6 +161,8 @@ def test_cli_defaults_and_failures(tmp_path):
     for options, expected in [
         ([], 1),
         (["--minimum", "2"], 0),
+        (["--minimum", "2", "--require-stratum", "CN-51:math:2"], 0),
+        (["--minimum", "2", "--require-stratum", "CN-50:math:2"], 1),
         (["--minimum", "2", "--require-group", "ocr_extract", "fixture", "m"], 0),
         (["--minimum", "2", "--require-group", "ocr_extract", "fixture", "absent"], 1),
     ]:

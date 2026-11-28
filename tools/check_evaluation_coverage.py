@@ -8,7 +8,7 @@ from hashlib import file_digest
 from pathlib import Path
 
 from summarize_evaluation import read_results
-from validate_evaluation_manifest import validate_manifest
+from validate_evaluation_manifest import required_stratum, validate_manifest
 
 
 def _sha256(path):
@@ -16,13 +16,16 @@ def _sha256(path):
         return file_digest(source, "sha256").hexdigest()
 
 
-def check_coverage(manifest, results, *, minimum=300, required_groups=()):
+def check_coverage(manifest, results, *, minimum=300, required_groups=(), required_strata=()):
     failure = {"ready": False, "groups": []}
     try:
         manifest_sha256 = _sha256(manifest)
-        registration = validate_manifest(manifest, minimum=minimum)
+        registration = validate_manifest(manifest, minimum=minimum, required_strata=required_strata)
+        strata = {"strata": registration["strata"]} if "strata" in registration else {}
         if not registration["ready"]:
-            return {**failure, "code": "incomplete_registration"}
+            if strata and _sha256(manifest) != manifest_sha256:
+                return {**failure, "code": "metadata_changed_during_check"}
+            return {**failure, **strata, "code": "incomplete_registration"}
         results_sha256 = _sha256(results)
         rows, errors = read_results(results)
         if errors:
@@ -59,6 +62,7 @@ def check_coverage(manifest, results, *, minimum=300, required_groups=()):
         "manifest_sha256": manifest_sha256,
         "results_sha256": results_sha256,
         "groups": coverage,
+        **strata,
         "disclaimer": "Metadata coverage only; does not verify licenses, quality or release approval.",
     }
 
@@ -68,6 +72,7 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("results", type=Path)
     parser.add_argument("--minimum", type=int, default=300)
+    parser.add_argument("--require-stratum", type=required_stratum, action="append", default=[])
     parser.add_argument(
         "--require-group",
         nargs=3,
@@ -80,7 +85,11 @@ def main():
     if args.minimum < 1:
         parser.error("minimum must be positive")
     report = check_coverage(
-        args.manifest, args.results, minimum=args.minimum, required_groups=args.require_group
+        args.manifest,
+        args.results,
+        minimum=args.minimum,
+        required_groups=args.require_group,
+        required_strata=args.require_stratum,
     )
     print(json.dumps(report, ensure_ascii=True, allow_nan=False))
     return 0 if report["ready"] else 1
