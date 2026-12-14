@@ -43,6 +43,33 @@ def _complete_error(student, item_id, attempt_id, *, expect: int) -> dict:
 # ---------------------------------------------------------------- 到期
 
 
+@pytest.mark.parametrize("prior_failure", [True, False])
+def test_replay_only_uses_own_confirmed_recovery_and_never_changes_due_dates(
+    onboarded, new_student, clock, db, settings, prior_failure
+):
+    from tools.review_replay import replay_math
+
+    item = _mistake(onboarded)
+    other = new_student()
+    _mistake(other)
+    for answer in ([blank("5"), blank("4")] if prior_failure else [blank("4")]):
+        clock.advance(days=1)
+        _, attempt, _ = _retest(onboarded, item, answer)
+        _complete(onboarded, item, attempt)
+    before = _reviews(onboarded, "all")
+    fixed, candidate = replay_math(
+        db, onboarded.user_id, clock.now(), [0, 0, 5, 0], settings.review_intervals
+    )
+    assert fixed.scheduled == [None]
+    if prior_failure:
+        assert candidate.scheduled == [2]
+        assert candidate.backlog == [0, 0, 0, 0]
+    else:
+        assert candidate == fixed
+    assert _reviews(onboarded, "all") == before
+    assert _reviews(onboarded) == []
+
+
 def test_a_mistake_is_scheduled_but_not_due_yet(onboarded):
     item = _mistake(onboarded)
 
