@@ -17,9 +17,10 @@ def build(output: Path):
     report = scan(papers, [])
     for ref, hits in report["items"].items():
         for hit in hits:
-            if hit["signal"] in {"same_text", "same_pattern", "renamed_variables"}:
+            if hit["signal"] in {"same_text", "same_pattern", "renamed_variables", "reworded"}:
                 raise ValueError(f"{ref} 与 {hit['ref']} 疑似重复，请换题后重新导出")
     forms = {}
+    comparisons = {}
     review = [
         "# 数学试点内部审校稿（未审，禁止发放）",
         f"候审源稿 SHA-256　{report['review_sha256']}",
@@ -41,12 +42,23 @@ def build(output: Path):
                     points=1,
                 )
             )
+            entry = entries[-1]
+            group = comparisons.setdefault((entry.topic, entry.difficulty), {})
+            group[f"{name}{i + 1}"] = item["shortcut"]
         content = ("\n\n".join(paper) + "\n").encode()
         forms[name] = Form(
             sha256=sha256(content).hexdigest(), rubric=DRAFT_RUBRIC, items=entries
         ).model_dump()
         with (output / f"{name}.md").open("xb") as f:
             f.write(content)
+    review.append("## 跨卷解法对照（仅供审校）")
+    review.append("逐组核对换元后是否同构、取等条件是否一致，以及前卷反馈是否会提示后卷。")
+    for (topic, difficulty), group in comparisons.items():
+        label = "函数单调性" if topic == "math.function.monotonicity" else "基本不等式"
+        review.append("### " + " / ".join(group))
+        review.append(f"{label} · 难度 {difficulty}")
+        review.append("\n".join(f"- {ref}　{hint}" for ref, hint in group.items()))
+        review.append("待填写：保留或换题的依据、需延后展示的反馈。")
     draft = dict(
         status="draft",
         matched_unseen_reviewed=False,

@@ -7,13 +7,35 @@ from math_pilot import Form
 from math_trial_forms import SOURCE, build
 
 
-def test_renamed_trial_item_stops_export_before_writing(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("求 x+2", "求 y+3"),
+        ("已知 x>0，求 3x+12/x 的最小值。", r"若 $t>0$，则 $4t+\frac{16}{t}$ 的最小值为____。"),
+        ("函数 f(x)=x²−2x 的单调递增区间是（ ）", "求函数 $f(t)=t^2-6t$ 的递增区间。"),
+    ],
+)
+def test_renamed_trial_item_stops_export_before_writing(tmp_path, monkeypatch, first, second):
     paper = tmp_path / "input.json"
-    paper.write_text(json.dumps({"A": [{"stem": "求 x+2"}], "C": [{"stem": "求 y+3"}]}))
+    paper.write_text(json.dumps({"A": [{"stem": first}], "C": [{"stem": second}]}))
     monkeypatch.setattr("math_trial_forms.SOURCE", paper)
     with pytest.raises(ValueError, match="A1 与 C1"):
         build(tmp_path)
     assert list(tmp_path.iterdir()) == [paper]
+
+
+def test_compare_methods_by_topic_and_difficulty_only_in_review(tmp_path):
+    build(tmp_path)
+    review = (tmp_path / "review.md").read_text(encoding="utf8")
+    papers = json.loads(SOURCE.read_text(encoding="utf8"))
+    for number in range(1, 5):
+        refs = " / ".join(f"{name}{number}" for name in papers)
+        block = review.split(f"### {refs}\n")[1].split("\n##")[0]
+        for name, items in papers.items():
+            hint = items[number - 1]["shortcut"]
+            assert hint in block
+            student = (tmp_path / f"{name}.md").read_text(encoding="utf8")
+            assert hint not in student and refs not in student
 
 
 def test_trial_forms(tmp_path):
@@ -56,7 +78,8 @@ def test_answers():
     s = range(1, 11)
     expected = [
         min(a for a in s if inc(lambda x, a=a: 2 * a * x - x * x, -1, 4)),
-        min(b for b in s if inc(lambda x: x + 9 / x, b, 12)),
+        # 包含临界常值函数 a=4，须严格递增。
+        min(a for a in range(-10, 11) if inc(lambda x, a=a: (a * x + 8) / (x + 2), 0, 12)),
         min(3 * x + F(12, x) for x in s),
         max(x * (26 - x) for x in s),
         max(a for a in s if inc(lambda x, a=a: (x - a) ** 2, 5, 9)),

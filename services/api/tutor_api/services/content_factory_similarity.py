@@ -41,10 +41,35 @@ def _formula_shape(formula: re.Match[str]) -> str:
     return _NUMBER_TOKEN.sub(lambda m: "#" if m[0][0].isdigit() else m[0], _formula_layout(formula))
 
 
+_QUERY = re.compile(
+    r"(?P<prefix>^|,)(?:则|求|求出)?(?P<target>(?:函数)?\$[^$]+\$)"
+    r"的?(?:单调)?(?P<goal>递增区间|递减区间|最大值|最小值)"
+    r"(?:是|为)?(?:\(\)|_{2,})?[。.?]?(?P<format>\(用区间表示\)[。.]?)?$"
+)
+
+
+def _question_wording(shape: str) -> str:
+    # 只折叠完整的末尾问句。保留前提、公式内文字、附加作答条件。
+    match = _QUERY.search(shape)
+    if not match or shape[: match.start()].count("$") % 2:
+        return shape
+    if match["format"] and not match["goal"].endswith("区间"):
+        return shape
+    premise = re.sub(r"^已知(?=\$)", "若", shape[: match.start()])
+    return premise + match["prefix"] + match["target"] + "的" + match["goal"]
+
+
+_PROBABILITY_COUNT = re.compile(
+    r"(?<![第\d.])(?:\d+(?:\.\d+)?(?=%)|\d+(?=个(?:红球|白球|球)|次试验|次的概率))"
+)
+
+
 def transfer_key(stem: str) -> str:
     """数学练习按整段题干的变量首次出现顺序识别换名副本。"""
     text, shape = stem_keys(stem)
-    return variable_key(shape) if shape else text
+    if not shape and "概率" in text and "$" not in text:
+        return _PROBABILITY_COUNT.sub("#", text)
+    return _question_wording(variable_key(shape)) if shape else text
 
 
 def variable_key(shape: str) -> str:

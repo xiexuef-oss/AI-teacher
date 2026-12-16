@@ -48,6 +48,86 @@ def records(plan):
     ]
 
 
+@pytest.mark.parametrize("usual,new,below", [(40001, 32001, True), (100, 80, False)])
+def test_savings_risk_uses_unrounded_interval(usual, new, below):
+    scope, p = trial()
+    plan = allocate(scope, p, datetime(2026, 10, 15, tzinfo=UTC))
+    rows = records(plan)
+    for row, assignment in zip(rows, plan["assignments"], strict=True):
+        minutes = usual if assignment["arm"] == "usual" else new
+        row["goal_minutes"] = minutes
+        row["weeks"] = [dict(school=0, extra=(minutes + 3) // 4)] * 4
+    result = report(scope, p, plan, rows, NOW)
+    assert result["paired"]["minutes_saved_pct"]["interval"] == [20, 20]
+    assert ("minutes_saved_pct" in result["risks"]) is below
+
+
+def test_missing_reversal_survives_display_rounding():
+    scope, p = trial(12)
+    plan = allocate(scope, p, datetime(2026, 10, 15, tzinfo=UTC))
+    rows = records(plan)
+    for row, assignment in zip(rows, plan["assignments"], strict=True):
+        row["independent"] = [99, 199] if assignment["arm"] == "usual" else [100, 201]
+    for arm, counts in (("usual", [1, 7900]), ("new", None)):
+        i = next(i for i, a in enumerate(plan["assignments"]) if a["arm"] == arm)
+        rows[i]["independent"] = counts
+    result = report(scope, p, plan, rows, NOW)
+    assert result["paired"]["independent_pp"]["roster_bounds"][0] == 0
+    assert "missing_can_reverse" in result["risks"]
+
+
+def test_attempt_weighting_exposes_reversal_and_uses_complete_pairs_only():
+    scope, p = trial(12)
+    plan = allocate(scope, p, datetime(2026, 10, 15, tzinfo=UTC))
+    rows = records(plan)
+    new = [row for row, a in zip(rows, plan["assignments"], strict=True) if a["arm"] == "new"]
+    for row in new:
+        row["independent"] = [1, 1]
+        row["day7"] = [0, 1]
+    new[0]["day7"] = [9, 10]
+    new[0]["independent"] = [50, 100]
+    new[-1]["independent"] = None
+    result = report(scope, p, plan, rows, NOW)
+    assert result["paired"]["independent_pp"]["estimate"] == 10
+    pooled = result["attempt_weighted"]["independent"]
+    assert pooled["usual"] == {"correct": 40, "valid": 50, "pct": 80}
+    assert pooled["new"] == {"correct": 54, "valid": 104, "pct": 51.923}
+    assert pooled["difference_pp"] == -28.077
+    assert "independent_weighting_reversal" in result["risks"]
+    assert result["attempt_weighted"]["day7"]["pairs"] == 6
+    assert result["attempt_weighted"]["day7"]["difference_pp"] == -10
+    assert "day7_weighting_reversal" not in result["risks"]
+    new[1]["day7"] = [9, 10]
+    assert "day7_weighting_reversal" in report(scope, p, plan, rows, NOW)["risks"]
+    new[-2]["independent"] = None
+    assert report(scope, p, plan, rows, NOW)["attempt_weighted"]["independent"] is None
+
+
+def test_joint_sensitivity_keeps_denominator_when_practice_volume_falls():
+    scope, p = trial(12)
+    plan = allocate(scope, p, datetime(2026, 10, 15, tzinfo=UTC))
+    rows = records(plan)
+    new = []
+    for a, row in zip(plan["assignments"], rows, strict=True):
+        row["post_date"] = "2026-11-12"
+        if a["arm"] == "new":
+            row.update(post=82, weeks=[dict(school=100, extra=30)] * 4)
+            new.append(row)
+    new[0]["independent"] = [1, 1]
+    new[1]["independent"] = None
+    new[2]["day7"] = [6, 10]
+    result = report(scope, p, plan, rows, NOW)
+    assert result["joint"]["met_pct"] == 80
+    assert result["joint_same_or_more_attempts_pct"] == 60
+    assert "joint_depends_on_fewer_attempts" in result["risks"]
+    new[0]["independent"] = [9, 11]
+    result = report(scope, p, plan, rows, NOW)
+    assert result["joint_same_or_more_attempts_pct"] == 80
+    assert "joint_depends_on_fewer_attempts" not in result["risks"]
+    new[3]["independent"] = None
+    assert report(scope, p, plan, rows, NOW)["joint_same_or_more_attempts_pct"] is None
+
+
 def test_joint_result_requires_time_and_learning_in_the_same_pairs():
     scope, p = trial(20)
     plan = allocate(scope, p, datetime(2026, 10, 15, tzinfo=UTC))
@@ -71,6 +151,27 @@ def test_joint_result_requires_time_and_learning_in_the_same_pairs():
     assert result["paired"]["total_weekly"]["estimate"] == -10
     assert result["joint"]["met_pct"] == 0
     assert "no_joint_match" in result["risks"]
+    assert result["faster_transfer"] == dict(n=5, lower_pct=100, mean_difference_pp=-10)
+    assert "faster_but_lower_transfer" in result["risks"]
+    rows[0]["day7"] = None
+    rows[0]["delay_date"] = None
+    result = report(scope, p, plan, rows, NOW)
+    assert result["faster_transfer"] is None
+    assert "faster_but_lower_transfer" not in result["risks"]
+
+
+def test_faster_transfer_includes_nonattainers_and_exposes_mixed_results():
+    scope, p = trial()
+    plan = allocate(scope, p, NOW)
+    rows = records(plan)
+    for assignment, row in zip(plan["assignments"], rows, strict=True):
+        row["post_date"] = "2026-11-12"
+        if assignment["arm"] == "new":
+            row.update(post=70, goal_minutes=None, weeks=[dict(school=100, extra=30)] * 4)
+            row["day7"] = [6 if row in rows[:2] else 8, 10]
+    result = report(scope, p, plan, rows, NOW)
+    assert result["faster_transfer"] == dict(n=5, lower_pct=20, mean_difference_pp=6)
+    assert "faster_but_lower_transfer" in result["risks"]
 
 
 def test_joint_missing_dates_small_sample_and_invalid_measurement():
@@ -141,6 +242,33 @@ def test_local_command_round_trip_and_no_overwrite(tmp_path):
     assert "p000" not in raw
     assert run(*args).returncode != 0
     assert (tmp_path / "report.json").read_text(encoding="utf-8") == raw
+    for filename, field, conflict in [
+        ("scope.json", "expires_at", '"2000-01-01T00:00:00Z"'),
+        ("protocol.json", "target", "90"),
+        ("plan.json", "arm", '"unknown"'),
+        ("results.json", "day7", "[0,10]"),
+    ]:
+        path = tmp_path / filename
+        original = path.read_text()
+        key = json.dumps(field)
+        path.write_text(original.replace(key, f"{key}: {conflict}, {key}", 1))
+        assert run("report", "ambiguous.json", *args[2:]).returncode != 0
+        assert not (tmp_path / "ambiguous.json").exists()
+        path.write_text(original)
+
+
+@pytest.mark.parametrize("change", ["target", "delay_form", "baseline"])
+def test_report_rejects_revised_protocol_after_allocation(change):
+    scope, p = documented_trial()
+    plan = allocate(scope, p, NOW)
+    if change == "target":
+        p["target"] = 76
+    elif change == "delay_form":
+        p["forms"]["C"]["sha256"] = "a" * 64
+    else:
+        p["roster"][0]["baseline"][0]["extra"] = 61
+    with pytest.raises(ValueError, match="分配记录不匹配"):
+        report(scope, p, plan, [], NOW)
 
 
 @pytest.mark.parametrize("school, expected", [(120, -10), (130, 0), (150, 20)])
@@ -419,7 +547,13 @@ def test_command_verifies_actual_papers_before_writing(tmp_path, monkeypatch):
     ]
     monkeypatch.setattr(sys, "argv", report_args)
     main()
-    assert (tmp_path / "report").is_file()
+    checked = json.loads((tmp_path / "report").read_text(encoding="utf-8"))
+    assert checked["paper_evidence"] == "files_matched"
+    assert checked["delay_coverage"] == "complete"
+    monkeypatch.setattr(sys, "argv", [*report_args[:4], "unchecked", *report_args[9:]])
+    main()
+    unchecked = json.loads((tmp_path / "unchecked").read_text(encoding="utf-8"))
+    assert unchecked["paper_evidence"] == "manifest_only"
     report_args[4] = "invalid"
     args[4] = "invalid"
     (tmp_path / "C").write_bytes(b"changed")
@@ -430,10 +564,70 @@ def test_command_verifies_actual_papers_before_writing(tmp_path, monkeypatch):
         assert not (tmp_path / "invalid").exists()
 
 
+@pytest.mark.parametrize("topic,shared,extra", [("ineq", 2, 0), ("mono", 1, 0), ("other", 1, 1)])
+def test_delay_topic_coverage_is_separate_from_answer_coverage(topic, shared, extra):
+    scope, p = documented_trial()
+    delay = p["forms"]["C"]["items"]
+    delay[0].update(topic=topic, difficulty=3, points=10)
+    plan = allocate(scope, p, NOW)
+    rows = records(plan)
+    for row in rows:
+        row.update(post_sha256="2" * 64, delay_sha256="3" * 64, day7=[2, 2])
+    result = report(scope, p, plan, rows, NOW)
+    assert result["delay_coverage"] == "complete"
+    assert result["delay_topics"] == dict(reference=2, shared=shared, additional=extra)
+    assert ("delay_topics_missing" in result["risks"]) == (shared < 2)
+    assert ("delay_topics_added" in result["risks"]) == bool(extra)
+    assert "other" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("change,expected", [("swap", 0), ("repeat", 100), ("skew", 83.333)])
+def test_delay_mix_compares_topic_and_difficulty_together(change, expected):
+    scope, p = documented_trial()
+    items = p["forms"]["C"]["items"]
+    if change == "swap":
+        items[0]["difficulty"], items[1]["difficulty"] = 2, 1
+    else:
+        items.append(dict(items[0], fingerprint="a" * 64))
+        if change == "repeat":
+            items.append(dict(items[1], fingerprint="b" * 64))
+    plan = allocate(scope, p, NOW)
+    rows = records(plan)
+    for row in rows:
+        row.update(post_sha256="2" * 64, delay_sha256="3" * 64, day7=[2, len(items)])
+    result = report(scope, p, plan, rows, NOW)
+    assert result["delay_coverage"] == "complete"
+    assert result["delay_topics"]["shared"] == 2
+    assert result["delay_mix_overlap_pct"] == expected
+    assert ("delay_mix_changed" in result["risks"]) == (expected < 100)
+    assert "ineq" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("change", ["split", "redistribute", "reorder"])
+def test_equal_total_points_do_not_hide_different_item_load(change):
+    scope, p = documented_trial()
+    pre, post = (p["forms"][key]["items"] for key in "AB")
+    post[0]["points"] = 20
+    post.append(dict(post[0], fingerprint="a" * 64))
+    if change != "split":
+        pre[0]["points"] = 10 if change == "redistribute" else 20
+        pre.append(dict(pre[0], fingerprint="b" * 64, points=40 - pre[0]["points"]))
+    post.reverse()
+    plan = allocate(scope, p, NOW)
+    rows = records(plan)
+    for row in rows:
+        row.update(post_sha256="2" * 64, delay_sha256="3" * 64, day7=[2, 2])
+    result = report(scope, p, plan, rows, NOW)
+    assert ("pre_post_item_load_changed" in result["risks"]) == (change != "reorder")
+    assert "ineq" not in json.dumps(result)
+
+
 def test_pilot_checks_delivered_forms_and_preserves_old_risk():
     scope, p = trial()
     plan = allocate(scope, p, NOW)
-    assert "forms_unverified" in report(scope, p, plan, records(plan), NOW)["risks"]
+    unverified = report(scope, p, plan, records(plan), NOW)
+    assert "forms_unverified" in unverified["risks"]
+    assert unverified["delay_mix_overlap_pct"] is None
     scope, p = documented_trial()
     p["forms"]["B"]["items"].reverse()
     plan = allocate(scope, p, NOW)
@@ -487,6 +681,7 @@ def test_partial_delay_does_not_establish_joint_success():
     result = report(scope, protocol, plan, rows, NOW)
     assert result["joint"]["assessed"] == 0
     assert result["incomplete"] and "partial_delay" in result["risks"]
+    assert result["delay_coverage"] == "incomplete"
     assert result["new"]["day7_coverage_pct"] == 50
     assert result["usual"]["day7_coverage_pct"] == 100
     metric = result["paired"]["day7_pp"]
@@ -506,6 +701,8 @@ def test_delay_bounds_suppress_small_samples_and_unknown_forms():
     plan = allocate(scope, protocol, NOW)
     legacy = report(scope, protocol, plan, records(plan), NOW)
     assert legacy["new"]["day7_coverage_pct"] is None
+    assert legacy["paper_evidence"] == "no_manifest"
+    assert legacy["delay_coverage"] == "unknown"
     assert legacy["paired"]["day7_pp"]["item_bounds"] is None
     scope, protocol = documented_trial()
     plan = allocate(scope, protocol, NOW)
@@ -517,6 +714,7 @@ def test_delay_bounds_suppress_small_samples_and_unknown_forms():
     result = report(scope, protocol, plan, rows, NOW)
     assert result["paired"]["day7_pp"]["item_bounds"] is None
     assert result["new"]["day7_coverage_pct"] is None
+    assert result["delay_coverage"] == "incomplete"
 
 
 def test_delay_item_bounds_include_absent_and_partly_observed_students():
@@ -633,6 +831,30 @@ def test_lower_post_despite_larger_gain_is_visible_on_same_pairs():
     small = report(scope, p, plan, rows, NOW)["paired"]
     assert small["matched_pre_pp"]["estimate"] is None
     assert small["post_pp"]["roster_bounds"] is None
+
+
+@pytest.mark.parametrize("timed", [4, 5])
+def test_time_saving_reports_scores_for_exactly_the_timed_pairs(timed):
+    scope, p = trial(12)
+    plan = allocate(scope, p, NOW)
+    rows = records(plan)
+    for i, (row, assignment) in enumerate(zip(rows, plan["assignments"], strict=True)):
+        if assignment["arm"] == "new":
+            if i // 2 < timed:
+                row["post"] = 79
+            else:
+                row.update(post=100, goal_minutes=None)
+    result = report(scope, p, plan, rows, NOW)
+    paired = result["paired"]
+    assert paired["post_pp"]["estimate"] > 0
+    for field in ("timed_post_pp", "timed_gain_pp"):
+        stat = paired[field]
+        assert stat["n"] == paired["goal_minutes_saved"]["n"] == timed
+        if timed < 5:
+            assert stat["estimate"] is None and stat["interval"] is None
+        else:
+            assert stat["estimate"] < 0
+    assert ("timed_scores_lower" in result["risks"]) == (timed >= 5)
 
 
 def test_time_to_target_shows_absolute_minutes_saved_for_same_pairs():

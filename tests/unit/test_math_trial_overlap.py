@@ -1,6 +1,58 @@
 from math_trial_overlap import scan
 
 
+def test_reworded_historical_subquestion_preserves_conditions_and_goal():
+    paper = {"A": [{"stem": "已知 x>0，求 3x+12/x 的最小值。"}]}
+    rows = [
+        (
+            "old",
+            1,
+            2,
+            {
+                "stem": "若 $y>0$，",
+                "subquestions": [
+                    {"stem": "则 $5y+20/y$ 的最小值为____。"},
+                    {"stem": "则 $5y+20/y$ 的最大值为____。"},
+                    {"stem": "则 $5y+20/y$ 的最小值为____。（取整数）"},
+                ],
+            },
+        ),
+        ("negative", 1, 1, {"stem": "若 y<0，求 5y+20/y 的最小值。"}),
+    ]
+    report = scan(paper, rows)
+    assert [h for h in report["items"]["A1"] if h["signal"] == "reworded"] == [
+        dict(ref="old@1/1", historic=True, signal="reworded")
+    ]
+
+
+def test_subquestions_include_shared_stem_and_options_without_exposing_text():
+    papers = {"A": [{"stem": "若 x>0，求 3x+12/x 的最小值。"}]}
+    rows = [
+        (
+            "q",
+            1,
+            2,
+            {
+                "stem": "若 x>0，",
+                "subquestions": [
+                    {"stem": "求 3x+12/x 的最小值。"},
+                    {"stem": "另选", "options": [{"text": "5t+20/t"}]},
+                ],
+            },
+        ),
+        ("q", 2, 2, {"stem": "", "subquestions": [{"stem": papers["A"][0]["stem"]}]}),
+    ]
+    result = scan(papers, rows)
+    assert result["items"]["A1"] == [
+        dict(ref="q@1/1", historic=True, signal="same_text"),
+        dict(ref="q@1/2", historic=True, signal="expression"),
+        dict(ref="q@2/1", historic=False, signal="same_text"),
+    ]
+    assert result["versions"] == 2 and result["missing"] == 1
+    assert result["subquestions"] == 3
+    assert "最小值" not in str(result)
+
+
 def test_review_list_deduplicates_reverse_pairs_and_keeps_versions():
     from math_trial_overlap import review_list
 
@@ -52,6 +104,18 @@ def test_do_not_erase_powers_or_unrelated_constants():
         [("a", 1, 1, {"stem": "求 $x^3+8x$ 的最小值。"}), ("b", 1, 1, {"stem": "无关"})],
     )
     assert not any(x["signal"] in ("same_text", "same_pattern") for x in report["items"]["A1"])
+
+
+def test_reworded_formula_in_old_option_preserves_variable_relationships():
+    papers = {"C": [{"stem": "求 $3x+12/x$ 的最小值。"}]}
+    rows = [
+        ("a", 1, 2, {"stem": "下列式子中", "options": [{"text": "$5t+20/t$"}]}),
+        ("a", 2, 2, {"stem": "比较 $5t+20/y$"}),
+        ("b", 1, 1, {"stem": "化简 $5t+20/t^2$"}),
+    ]
+    assert scan(papers, rows)["items"]["C1"] == [
+        dict(ref="a@1", historic=True, signal="expression")
+    ]
 
 
 def test_complete_expressions_and_context():
